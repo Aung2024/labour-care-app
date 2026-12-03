@@ -324,3 +324,6 @@ exports.startDashboardV4Backfill =
   analyticsV4Functions.startDashboardV4Backfill;
 exports.dashboardV4BackfillWorker =
   analyticsV4Functions.dashboardV4BackfillWorker;
+
+const assistantFunctions = require('./src/assistant/ask');
+exports.askDashboardAssistant = assistantFunctions.askDashboardAssistant;

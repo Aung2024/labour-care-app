@@ -512,13 +512,15 @@ const buildResultFromPages = async (input, pages, scope) => {
   )
 }
 
-const queryDashboardV4 = onCall({
-  region: REGION,
-  timeoutSeconds: 60,
-  memory: '1GiB'
-}, async (request) => {
-  const user = await authorizedUser(request)
-  const input = validateInput(request.data)
+const roleModesFor = (role) => {
+  if (role === 'midwife') return ['month']
+  if (role === 'tmo' || role === 'township medical officer') return ['month', 'facility']
+  if (role === 'regional officer') return ['month', 'facility', 'township']
+  return ['month', 'facility', 'township', 'region']
+}
+
+const runDashboardV4Query = async (user, rawInput) => {
+  const input = validateInput(rawInput)
   const scope = allowedScope(user, input)
   const key = cacheKey({ ...input, scope })
   const cacheRef = db().collection(CACHE_COLLECTION).doc(key)
@@ -527,15 +529,8 @@ const queryDashboardV4 = onCall({
     cached.get('expiresAt').toMillis && cached.get('expiresAt').toMillis() > Date.now()) {
     return { ...cached.data(), cacheKey: key, source: 'cache' }
   }
-  const roleModes = user.role === 'midwife'
-    ? ['month']
-    : user.role === 'tmo' || user.role === 'township medical officer'
-      ? ['month', 'facility']
-      : user.role === 'regional officer'
-        ? ['month', 'facility', 'township']
-        : ['month', 'facility', 'township', 'region']
   const result = await buildResultFromPages(
-    { ...input, allowedModes: roleModes },
+    { ...input, allowedModes: roleModesFor(user.role) },
     readContributionPages(input, scope),
     scope
   )
@@ -544,6 +539,15 @@ const queryDashboardV4 = onCall({
     expiresAt: new Date(Date.now() + V4_CACHE_TTL_MS)
   })
   return { ...result, cacheKey: key, source: 'server' }
+}
+
+const queryDashboardV4 = onCall({
+  region: REGION,
+  timeoutSeconds: 60,
+  memory: '1GiB'
+}, async (request) => {
+  const user = await authorizedUser(request)
+  return runDashboardV4Query(user, request.data)
 })
 
 const requestDashboardV4Export = onCall({
@@ -641,6 +645,7 @@ module.exports = {
   ensureDashboardV4BackfillJob,
   processDashboardV4BackfillBatch,
   authorizedUser,
+  runDashboardV4Query,
   validateInput,
   allowedScope,
   buildResult,

@@ -40,8 +40,7 @@ self.MNCH_PWA_MANIFEST = {
     "/newborn-report.html",
     "/overall-patient-report.html",
     "/labour-care-entry.html",
-    "/labour-care-setup.html",
-    "/visit-edit.html"
+    "/labour-care-setup.html"
   ],
   "htmlRoutes": [
     "/admin.html",
@@ -154,6 +153,7 @@ self.MNCH_PWA_MANIFEST = {
     "/js/clinical-refer-flow.js",
     "/js/clinical-validator.js",
     "/js/consent-manager.js",
+    "/js/dashboard-assistant.js",
     "/js/dashboard-charts.js",
     "/js/dashboard-data.js",
     "/js/dashboard-metrics-config.js",
@@ -218,6 +218,7 @@ self.MNCH_PWA_MANIFEST = {
     "/js/visit-edit-approval-badge.js",
     "/css/choice-controls.css",
     "/css/compact-app-bar.css",
+    "/css/dashboard-assistant.css",
     "/css/dashboard-v3.css",
     "/css/hrt-register.css",
     "/css/monthly-report.css",

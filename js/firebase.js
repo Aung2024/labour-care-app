@@ -22,7 +22,8 @@ var MOH_FIREBASE_CONFIG = {
     sendHrtSms: "/api/send-hrt-sms",
     queryDashboardV4: "/api/query-dashboard-v4",
     queryHrtStatusSummary: "/api/query-hrt-status-summary",
-    requestDashboardV4Export: "/api/request-dashboard-v4-export"
+    requestDashboardV4Export: "/api/request-dashboard-v4-export",
+    askDashboardAssistant: "/api/ask-dashboard-assistant"
   }
 };
 
