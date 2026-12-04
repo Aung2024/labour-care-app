@@ -270,16 +270,27 @@ const loadAssistantUser = async (request, database) => {
 }
 
 const askWithDatabase = async (request, dependencies) => {
+  const started = Date.now()
+  let stage = 'authorization'
+  let usedModel = false
+  let status = 'error'
   try {
     const database = dependencies.database
     const user = await loadAssistantUser(request, database)
-    return await answerQuestion({
+    stage = 'query'
+    const result = await answerQuestion({
       user,
       question: request.data && request.data.question,
       context: request.data && request.data.context,
       store: dependencies.store || createFirestoreStore(database),
       runDashboardQuery: dependencies.runDashboardQuery || runDashboardV4Query,
-      generate: dependencies.generate,
+      generate: async (body) => {
+        stage = 'provider'
+        usedModel = true
+        const response = await dependencies.generate(body)
+        stage = 'query'
+        return response
+      },
       audit: dependencies.audit || (async ({ question, tool, args, patientId }) => {
         try {
           await database.collection(AUDIT_COLLECTION).add({
@@ -295,6 +306,8 @@ const askWithDatabase = async (request, dependencies) => {
         }
       })
     })
+    status = result.partial ? 'partial' : 'ok'
+    return result
   } catch (error) {
     if (error instanceof HttpsError) throw error
     if (error instanceof ToolError) throw new HttpsError(error.code, error.message)
@@ -302,6 +315,8 @@ const askWithDatabase = async (request, dependencies) => {
     if (explained) throw new HttpsError('unavailable', explained)
     console.error('askDashboardAssistant failed', error)
     throw new HttpsError('internal', 'The assistant could not answer that question.')
+  } finally {
+    console.info('assistant_request', { stage, usedModel, status, elapsedMs: Date.now() - started })
   }
 }
 

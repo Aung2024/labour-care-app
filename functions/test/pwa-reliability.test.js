@@ -133,6 +133,21 @@ test('production config explicitly enables the worker with a versioned cache', (
   assert.match(buildScript, /mode === 'production'/)
 })
 
+test('Netlify v3 retires its review cache even in a production context; release builds still enable it', (t) => {
+  const tmp = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'mnch-worker-build-'))
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
+  fs.mkdirSync(path.join(tmp, 'scripts'))
+  const script = path.join(tmp, 'scripts/build-pwa-release.js')
+  fs.copyFileSync(path.join(root, 'scripts/build-pwa-release.js'), script)
+  fs.copyFileSync(path.join(root, 'service-worker.js'), path.join(tmp, 'service-worker.js'))
+  for (const [branch, enabled] of [['v3', false], ['main', true]]) {
+    require('node:child_process').execFileSync(process.execPath, [script], {
+      env: { ...process.env, BRANCH: branch, CONTEXT: 'production', PWA_RELEASE_MODE: 'production' }
+    })
+    assert.equal(JSON.parse(fs.readFileSync(path.join(tmp, 'pwa-release-config.json'))).enabled, enabled)
+  }
+})
+
 test('stable shell includes Login, Home, List, and update dependencies', () => {
   const sw = readAppFile('service-worker.js')
   const requiredPaths = [

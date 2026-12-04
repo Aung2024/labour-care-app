@@ -107,9 +107,8 @@ const generateBazaarlink = async ({ apiKey, body, model, fetchImpl }) => {
   const fetchFn = fetchImpl || fetch
   const controller = typeof AbortController === 'function' ? new AbortController() : null
   const timer = controller ? setTimeout(() => controller.abort(), 12000) : null
-  let response
   try {
-    response = await fetchFn(ENDPOINT, {
+    const response = await fetchFn(ENDPOINT, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -123,22 +122,21 @@ const generateBazaarlink = async ({ apiKey, body, model, fetchImpl }) => {
       }),
       signal: controller ? controller.signal : undefined
     })
+    // Keep the timeout active while reading the body, not just the headers.
+    const payload = await response.json().catch((error) => {
+      if (controller?.signal.aborted) throw error
+      return {}
+    })
+    if (!response.ok) throw new Error(payload.error?.message || 'Bazaarlink request failed.')
+    return fromCompletion(payload)
   } catch (error) {
-    if (error && (error.name === 'AbortError' || /aborted/i.test(error.message || ''))) {
+    if (controller?.signal.aborted || error?.name === 'AbortError') {
       throw new Error('The assistant model took too long.')
     }
     throw error
   } finally {
     if (timer) clearTimeout(timer)
   }
-  const payload = await response.json().catch(() => ({}))
-  if (!response.ok) {
-    const message = payload.error && payload.error.message
-      ? payload.error.message
-      : 'Bazaarlink request failed.'
-    throw new Error(message)
-  }
-  return fromCompletion(payload)
 }
 
 module.exports = {

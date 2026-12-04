@@ -2,7 +2,9 @@ const fs = require('node:fs')
 const path = require('node:path')
 
 const root = path.resolve(__dirname, '..')
-const mode = process.env.PWA_RELEASE_MODE || 'testing'
+// Netlify can treat v3 as a site's production branch during client review.
+// Check the actual branch so it cannot inherit the midwife release's worker.
+const mode = process.env.BRANCH === 'v3' ? 'testing' : process.env.PWA_RELEASE_MODE || 'testing'
 const releaseId = process.env.PWA_RELEASE_ID || '20261018-navigation-stability'
 const enabled = mode === 'production' || mode === 'release-candidate'
 

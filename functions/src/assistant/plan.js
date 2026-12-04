@@ -119,6 +119,11 @@ const anc = /\b(?:anc|antenatal(?: care)?)\b|ကိုယ်ဝန်ဆော�
 const visits = /\bvisits?\b|ပြသမှု|လာရောက်မှု|အကြိမ်ရေ|အကြိမ်|ကြိမ်/g
 const client = /\b(?:clients?|patients?)\b|လူနာ/g
 const delivery = /\b(?:deliveries|delivery)\b|မီးဖွားမှု|မီးဖွား|မွေးဖွားမှု|မွေးဖွား/g
+const tb = /\btb\b|tuberculosis|တီဘီ(?:ရောဂါ)?/gi
+const tbRate = /\b(?:percentage|percent|proportion|rate|share)\b|ရာခိုင်နှုန်း|နှုန်း|%/g
+const tbClarification = (question) => /[\u1000-\u109f]/.test(question)
+  ? 'ANC မှတ်တမ်းမှာ တီဘီလက္ခဏာရှိ သို့မဟုတ် တီဘီသံသယရှိလို့ မှတ်သားထားတဲ့ မိခင်ဦးရေကို ပြနိုင်ပါတယ်။ တီဘီအတည်ပြုလူနာဦးရေကို ဒီအချက်အလက်ကနေ မတွက်နိုင်ပါ။'
+  : 'The ANC indicator counts clients with recorded TB symptoms or suspected TB. It cannot verify confirmed TB diagnoses or additional clinical filters. Try “How many ANC clients were flagged for TB?”'
 const matchesOnly = (text, ...patterns) => !lettersLeft(patterns.reduce((value, pattern) => value.replace(pattern, ''), text))
 const has = (text, pattern) => text.search(pattern) >= 0
 
@@ -133,7 +138,10 @@ const planQuestion = (question, context = {}, now = new Date()) => {
   const { text, place, dates } = readScope(question, context, now)
   const byFacility = has(text, FACILITY_DIMENSION)
   const byMonth = has(text, MONTH_DIMENSION)
-  if (byFacility && byMonth) return null
+  if (byFacility && byMonth) {
+    if (has(text, tb)) invalidScope('Choose either a facility breakdown or a monthly trend.')
+    return null
+  }
   const asked = text.replace(FACILITY_DIMENSION, '').replace(MONTH_DIMENSION, '')
   const args = { ...place, ...dates }
   const dashboard = (metricKey) => ({
@@ -146,6 +154,17 @@ const planQuestion = (question, context = {}, now = new Date()) => {
       ...(dates || allTimeRange(now))
     }
   })
+  if (has(asked, tb)) {
+    // No model fallback for an unsupported TB qualifier: suspected and confirmed
+    // disease are not interchangeable, regardless of how the question is phrased.
+    const descriptors = /\b(?:with|flagged|suspected|symptoms?|pregnant|women|cases?|among|had|has)\b|မေမေ|ဖြစ်နေ(?:တဲ့|သော|သည့်)?|ဖြစ်(?:တဲ့|သော|သည့်)?|ရှိ(?:တဲ့|သော|သည့်)|သံသယ|လက္ခဏာ|ရောဂါ/g
+    if (!matchesOnly(asked, tb, tbRate, mother, anc, client, descriptors)) {
+      invalidScope(tbClarification(question))
+    }
+    const plan = dashboard('anc_tb')
+    plan.args.statistic = has(asked, tbRate) ? 'percentage' : 'count'
+    return plan
+  }
   if (has(asked, /goiter|ဂွိုက်တာ|ဂွိုင်တာ|လည်ပင်းကြီး/) &&
     matchesOnly(asked, /\b(?:goiter|yes|no|unknown|percentages?|percent|and)\b|လည်ပင်းကြီး|ဂွိုက်တာ|ဂွိုင်တာ|ရာခိုင်နှုန်း/g) && !byFacility && !byMonth) {
     return { name: 'group_field', args: { collection: 'antenatal_visits', field: 'goiterStatus', chart: 'donut', ...args } }
@@ -191,6 +210,13 @@ const fillToolArgs = (name, args, context = {}, question = '', now = new Date())
 const answerText = (question, result) => {
   const summary = result && result.summary || ''
   if (!/[\u1000-\u109F]/.test(question)) return summary
+  if (result.metricKey === 'anc_tb') {
+    const period = result.period === 'all time' ? 'ကာလအားလုံး' : result.period
+    const place = result.scope === DEFAULT_REGION ? 'နေပြည်တော်' : result.scope
+    const count = result.value === null ? 'မတွက်နိုင်ပါ (ANC မိခင်ဦးရေ မရှိပါ)' :
+      result.statistic === 'count' ? `${result.value} ဦး` : `${result.value}%`
+    return `${place}၊ ${period} — ANC မှတ်တမ်းတွင် တီဘီလက္ခဏာရှိ သို့မဟုတ် တီဘီသံသယရှိဟု မှတ်သားထားသော မိခင်: ${count}။ တီဘီအတည်ပြုလူနာဦးရေ မဟုတ်ပါ။`
+  }
   if (result.metricKey === 'registration_split') {
     return `${result.scope} (${result.period}) — မှတ်ပုံတင်ထားသော မိခင် ${result.groups[0].count} ဦး၊ ကလေး ${result.groups[1].count} ဦး။`
   }

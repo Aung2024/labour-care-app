@@ -358,8 +358,15 @@ const dashboardUnit = (format) => {
 async function queryDashboard (args, { user, runDashboardQuery }) {
   const key = text(args.metricKey)
   const split = key === 'registration_split'
-  const metric = split ? metricByKey.total_clients : Object.hasOwn(metricByKey, key) && metricByKey[key]
-  if (!metric) throw new ToolError('invalid-argument', 'Unknown dashboard metric.')
+  const definition = split ? metricByKey.total_clients : Object.hasOwn(metricByKey, key) && metricByKey[key]
+  if (!definition) throw new ToolError('invalid-argument', 'Unknown dashboard metric.')
+  const statistic = args.statistic || definition.format
+  const useNumerator = statistic === 'count' && definition.format === 'percent'
+  if (!useNumerator && statistic !== definition.format && !(statistic === 'percentage' && definition.format === 'percent')) {
+    throw new ToolError('invalid-argument', 'Unsupported statistic for this indicator.')
+  }
+  const metric = useNumerator ? { ...definition, format: 'count', denominator: null } : definition
+  const label = key === 'anc_tb' ? 'ANC clients flagged for TB symptoms or suspected TB' : metric.label
   const dimension = text(args.dimension || 'month')
   if (!CHART_DIMENSIONS.includes(dimension)) {
     throw new ToolError('invalid-argument', 'Chart dimension must be month, facility, township, or region.')
@@ -416,15 +423,17 @@ async function queryDashboard (args, { user, runDashboardQuery }) {
   return {
     tool: 'query_dashboard',
     metricKey: metric.key,
+    scope, period, statistic: metric.format,
     value,
     groups,
     chart: groups.length ? {
       type: chartType,
-      title: unit ? `${metric.label} (${unit})` : metric.label,
+      title: unit ? `${label} (${unit})` : label,
       dimension: byCategory ? 'category' : dimension
     } : null,
     partial: false,
-    summary: `${metric.label} for ${scope}, ${period}: ${display}.` +
+    summary: `${label} for ${scope}, ${period}: ${display}.` +
+      (key === 'anc_tb' ? ' This is an ANC screening indicator, not a confirmed TB diagnosis.' : '') +
       (missing ? ` Unavailable groups omitted: ${missing} (no positive denominator).` : '')
   }
 }
