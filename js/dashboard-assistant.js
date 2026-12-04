@@ -2,12 +2,15 @@
   'use strict'
 
   var SUGGESTIONS = [
-    'How many clients this year?',
-    'Goiter yes and no percentages for Pyinmana General Hospital',
-    'Which midwives are waiting for approval?'
+    'Chart ANC visits by facility last month',
+    'How many mothers and babies?',
+    'Show total deliveries last year'
   ]
 
-  var charts = []
+  var MAX_PENDING = 3
+  var REQUEST_TIMEOUT_MS = 120000
+  var chartLibrary
+  var watching = false
 
   var text = function (value) {
     return String(value || '').trim()
@@ -50,23 +53,30 @@
 
   var ensureCharts = function () {
     if (global.ApexCharts) return Promise.resolve()
-    return new Promise(function (resolve, reject) {
+    if (chartLibrary) return chartLibrary
+    chartLibrary = new Promise(function (resolve, reject) {
       var script = document.createElement('script')
       script.src = 'js/vendor/apexcharts.min.js'
       script.onload = function () { resolve() }
-      script.onerror = function () { reject(new Error('Chart library failed to load.')) }
+      script.onerror = function () {
+        chartLibrary = null
+        reject(new Error('Chart library failed to load.'))
+      }
       document.head.appendChild(script)
     })
+    return chartLibrary
   }
 
-  var destroyCharts = function () {
-    charts.forEach(function (chart) {
-      try { chart.destroy() } catch (error) { /* The panel is closing. */ }
-    })
-    charts = []
+  var unitFor = function (message) {
+    var titleUnit = /\((%|g|visits per client|category entries)\)$/.exec(text(message.chart && message.chart.title))
+    return text(message.unit || (message.chart && message.chart.unit) || (titleUnit && titleUnit[1]))
   }
 
-  var renderChart = function (host, chart, groups) {
+  var withUnit = function (value, unit) {
+    return String(value) + (unit === '%' ? '%' : unit ? ' ' + unit : '')
+  }
+
+  var renderChart = function (host, chart, groups, unit, charts) {
     if (!chart || !groups || !groups.length || !global.ApexCharts) return
     var labels = groups.map(function (group) { return group.label })
     var counts = groups.map(function (group) { return Number(group.count) || 0 })
@@ -80,26 +90,30 @@
       stroke: { curve: 'smooth', width: type === 'line' ? 3 : 0 }
     }
     if (type === 'donut') options.labels = labels
-    else options.xaxis = { categories: labels }
+    else {
+      options.xaxis = { categories: labels }
+      if (unit) options.yaxis = { title: { text: unit } }
+    }
     var plot = new global.ApexCharts(host, options)
     charts.push(plot)
-    plot.render()
+    return plot.render()
   }
 
   var rowLabel = function (row) {
     return row.name || row.displayName || row.midwife_name || row.email || row.patient_id || row.id || 'Record'
   }
 
-  var appendMessage = function (log, message, kind) {
-    var article = document.createElement('article')
+  var renderMessage = function (article, message, kind, charts, isCurrent) {
+    article.textContent = ''
     article.className = 'assistant-message assistant-message--' + kind
+    var unit = unitFor(message)
     var body = document.createElement('p')
     body.textContent = message.answer || message.question || ''
     article.appendChild(body)
     if (kind === 'assistant' && message.value != null && message.value !== '') {
       var value = document.createElement('p')
       value.className = 'assistant-value'
-      value.textContent = String(message.value)
+      value.textContent = withUnit(message.value, unit)
       article.appendChild(value)
     }
     if (message.groups && message.groups.length) {
@@ -110,9 +124,8 @@
         var label = document.createElement('span')
         label.textContent = group.label
         var count = document.createElement('strong')
-        count.textContent = group.percent == null
-          ? String(group.count)
-          : group.count + ' (' + group.percent + '%)'
+        count.textContent = withUnit(group.count, group.unit || unit) +
+          (group.percent == null ? '' : ' (' + group.percent + '%)')
         item.appendChild(label)
         item.appendChild(count)
         list.appendChild(item)
@@ -140,30 +153,27 @@
       host.className = 'assistant-chart'
       article.appendChild(host)
       ensureCharts().then(function () {
-        renderChart(host, message.chart, message.groups)
+        if (isCurrent()) return renderChart(host, message.chart, message.groups, unit, charts)
       }).catch(function () {
+        if (!isCurrent()) return
         var error = document.createElement('p')
         error.className = 'assistant-error'
         error.textContent = 'The chart could not be drawn. The counts above are still the verified result.'
         article.appendChild(error)
       })
     }
-    log.appendChild(article)
-    log.scrollTop = log.scrollHeight
-    return article
   }
 
-  var callAssistant = async function (question) {
-    if (!global.firebase || !firebase.auth || !firebase.auth().currentUser) {
-      throw new Error('Your session has expired.')
-    }
-    var token = await firebase.auth().currentUser.getIdToken()
+  var callAssistant = async function (user, question, context, signal, canSend) {
+    var token = await user.getIdToken()
+    if (!canSend()) throw new Error('The request is no longer active.')
     var url = callableUrl('askDashboardAssistant')
     if (!url) throw new Error('Assistant service URL is not configured.')
     var response = await fetch(url, {
       method: 'POST',
       mode: 'cors',
       cache: 'no-store',
+      signal: signal,
       headers: {
         'Content-Type': 'application/json',
         Authorization: 'Bearer ' + token
@@ -171,20 +181,26 @@
       body: JSON.stringify({
         data: {
           question: question,
-          context: dashboardContext()
+          context: context
         }
       })
     })
-    var body = await response.json().catch(function () { return {} })
+    var body = await response.json().catch(function () { return null })
+    if (response.status === 504 || (body && body.error && body.error.status === 'DEADLINE_EXCEEDED')) {
+      throw new Error('This question timed out. Please try asking it again.')
+    }
+    if (!body) throw new Error('The assistant returned an unreadable response. Please ask again.')
     if (!response.ok || (body.error && body.error.status)) {
       throw new Error(body.error && body.error.message || 'The assistant is unavailable.')
     }
     return body.result || body
   }
 
-  var mount = function (button) {
-    if (!button || button.dataset.assistantReady === 'true') return
-    button.dataset.assistantReady = 'true'
+  var mount = function (button, user) {
+    var active = true
+    var requests = new Set()
+    var charts = []
+    var isCurrent = function () { return active && firebase.auth().currentUser === user }
     var backdrop = document.createElement('div')
     backdrop.className = 'assistant-backdrop'
     backdrop.hidden = true
@@ -202,6 +218,7 @@
       '</header>',
       '<div class="assistant-suggestions"></div>',
       '<div class="assistant-log" aria-live="polite"></div>',
+      '<p class="assistant-capacity" role="status" hidden></p>',
       '<form class="assistant-form">',
       '<label class="visually-hidden" for="assistantQuestion">Question</label>',
       '<textarea id="assistantQuestion" name="question" rows="2" required placeholder="Ask about patients, visits, or accounts"></textarea>',
@@ -216,18 +233,20 @@
     var form = panel.querySelector('form')
     var input = panel.querySelector('textarea')
     var send = panel.querySelector('.assistant-send')
+    var capacity = panel.querySelector('.assistant-capacity')
+    capacity.textContent = 'Three questions are in progress. You can ask again when one finishes.'
     var lastFocus = button
 
-    SUGGESTIONS.forEach(function (question) {
+    var chips = SUGGESTIONS.map(function (question) {
       var chip = document.createElement('button')
       chip.type = 'button'
       chip.className = 'assistant-suggestion'
       chip.textContent = question
       chip.addEventListener('click', function () {
-        input.value = question
-        form.requestSubmit()
+        ask(question)
       })
       suggestions.appendChild(chip)
+      return chip
     })
 
     var setOpen = function (open) {
@@ -242,59 +261,110 @@
       }
     }
 
+    var updateCapacity = function () {
+      var full = requests.size >= MAX_PENDING
+      send.disabled = full
+      chips.forEach(function (chip) { chip.disabled = full })
+      capacity.hidden = !full
+    }
+
     var ask = async function (question) {
-      appendMessage(log, { question: question }, 'user')
-      var pending = appendMessage(log, {
+      if (!isCurrent() || requests.size >= MAX_PENDING) return
+      var context = dashboardContext()
+      var prompt = document.createElement('article')
+      renderMessage(prompt, { question: question }, 'user')
+      var reply = document.createElement('article')
+      renderMessage(reply, {
         answer: 'Calculating this from the live records. Please wait.'
       }, 'assistant')
-      pending.classList.add('assistant-message--pending')
-      send.disabled = true
-      try {
-        var result = await callAssistant(question)
-        pending.remove()
-        appendMessage(log, result, 'assistant')
-      } catch (error) {
-        pending.remove()
-        var message = error && error.message
-        if (!message || message === 'Failed to fetch' || /ERR_CONNECTION|network/i.test(message)) {
-          message = 'The assistant did not finish in time. Please ask again.'
+      reply.classList.add('assistant-message--pending')
+      log.appendChild(prompt)
+      log.appendChild(reply)
+      log.scrollTop = log.scrollHeight
+      var controller = global.AbortController ? new global.AbortController() : null
+      var timer
+      var cancel
+      var deadline = new Promise(function (_, reject) {
+        cancel = function () {
+          reject(new Error('This question timed out. Please try asking it again.'))
+          if (controller) controller.abort()
+          requests.delete(cancel)
         }
-        appendMessage(log, { answer: message }, 'assistant')
+        timer = global.setTimeout(cancel, REQUEST_TIMEOUT_MS)
+      })
+      requests.add(cancel)
+      updateCapacity()
+      var canSend = function () { return isCurrent() && requests.has(cancel) }
+      try {
+        var result = await Promise.race([
+          callAssistant(user, question, context, controller ? controller.signal : undefined, canSend),
+          deadline
+        ])
+        if (isCurrent()) renderMessage(reply, result, 'assistant', charts, isCurrent)
+      } catch (error) {
+        if (!isCurrent()) return
+        var message = error && error.message
+        if (!message || /failed to fetch|load failed|ERR_CONNECTION|network/i.test(message)) {
+          message = 'Could not reach the assistant. Check your connection and try again.'
+        } else if (/deadline.exceeded|deadline exceeded/i.test(message)) {
+          message = 'This question timed out. Please try asking it again.'
+        }
+        renderMessage(reply, { answer: message }, 'assistant')
       } finally {
-        send.disabled = false
-        input.focus()
+        global.clearTimeout(timer)
+        requests.delete(cancel)
+        if (isCurrent()) updateCapacity()
       }
     }
 
-    button.addEventListener('click', function () { setOpen(panel.hidden) })
+    var togglePanel = function () { if (isCurrent()) setOpen(panel.hidden) }
+    button.addEventListener('click', togglePanel)
     panel.querySelector('.assistant-close').addEventListener('click', function () { setOpen(false) })
     backdrop.addEventListener('click', function () { setOpen(false) })
-    document.addEventListener('keydown', function (event) {
+    var onKeydown = function (event) {
       if (event.key === 'Escape' && !panel.hidden) setOpen(false)
-    })
+    }
+    document.addEventListener('keydown', onKeydown)
     form.addEventListener('submit', function (event) {
       event.preventDefault()
       var question = text(input.value)
-      if (!question || send.disabled) return
+      if (!question || send.disabled || !isCurrent()) return
       input.value = ''
       ask(question)
     })
-  }
-
-  var showForAdmin = function (button) {
-    button.hidden = false
-    mount(button)
+    return function () {
+      active = false
+      requests.forEach(function (cancel) { cancel() })
+      button.removeEventListener('click', togglePanel)
+      document.removeEventListener('keydown', onKeydown)
+      button.setAttribute('aria-expanded', 'false')
+      charts.forEach(function (chart) {
+        try { chart.destroy() } catch (error) { /* Rendering may still be in progress. */ }
+      })
+      panel.remove()
+      backdrop.remove()
+    }
   }
 
   var watch = function () {
     var buttons = Array.prototype.slice.call(document.querySelectorAll('[data-assistant-button]'))
-    if (!buttons.length || !global.firebase || !firebase.auth) return
+    if (watching || !buttons.length || !global.firebase || !firebase.auth) return
+    watching = true
+    var cleanups = []
+    var generation = 0
     firebase.auth().onAuthStateChanged(function (user) {
+      var current = ++generation
+      cleanups.forEach(function (cleanup) { cleanup() })
+      cleanups = []
+      buttons.forEach(function (button) { button.hidden = true })
       if (!user) return
       firebase.firestore().collection('users').doc(user.uid).get().then(function (snapshot) {
         var profile = snapshot.exists ? snapshot.data() : {}
-        if (!isSuperAdmin(profile.role)) return
-        buttons.forEach(showForAdmin)
+        if (generation !== current || firebase.auth().currentUser !== user || !isSuperAdmin(profile.role)) return
+        buttons.forEach(function (button) {
+          cleanups.push(mount(button, user))
+          button.hidden = false
+        })
       }).catch(function () { /* The button stays hidden when the profile cannot be read. */ })
     })
   }

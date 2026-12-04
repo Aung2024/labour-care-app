@@ -179,28 +179,29 @@ async function groupedVisitRows (args, store, spec) {
     })
     return page
   }
-  const patients = await store.listPatients({ ...filters, limit: PATIENT_SCAN_CAP })
+  // The range describes visits, not the registration date of their parent patient.
+  const patients = await store.listPatients({ ...filters, startDate: '', endDate: '', limit: PATIENT_SCAN_CAP })
   const rows = []
   let partial = patients.partial
   let seen = 0
-  for (let index = 0; index < patients.rows.length; index += VISIT_READ_BATCH) {
+  for (let index = 0; index < patients.rows.length;) {
     if (seen >= VISIT_SCAN_CAP || Date.now() - started >= SCAN_BUDGET_MS) {
       partial = true
       break
     }
-    const batch = patients.rows.slice(index, index + VISIT_READ_BATCH)
-    const pages = await Promise.all(batch.map((patient) => (
-      store.listVisits(patient.id, args.collection, VISITS_PER_PATIENT)
+    const remaining = VISIT_SCAN_CAP - seen
+    const batch = patients.rows.slice(index, index + Math.min(VISIT_READ_BATCH, Math.ceil(remaining / VISITS_PER_PATIENT)))
+    index += batch.length
+    const limitFor = (i) => Math.min(VISITS_PER_PATIENT, remaining - i * VISITS_PER_PATIENT)
+    const pages = await Promise.all(batch.map((patient, i) => (
+      store.listVisits(patient.id, args.collection, limitFor(i))
     )))
-    pages.forEach((visits) => {
+    pages.forEach((visits, i) => {
+      if (visits.length >= limitFor(i)) partial = true
+      seen += visits.length
       visits.forEach((visit) => {
-        if (seen >= VISIT_SCAN_CAP) {
-          partial = true
-          return
-        }
         if (!inDateRange(visit[spec.dateField], text(filters.startDate), text(filters.endDate))) return
         rows.push(visit)
-        seen += 1
       })
     })
   }
@@ -324,14 +325,51 @@ async function findUsers (args, store) {
   }
 }
 
+const metricNumber = (raw) => {
+  if (typeof raw !== 'number' && (typeof raw !== 'string' || raw.trim() === '')) return null
+  const number = Number(raw)
+  return Number.isFinite(number) ? number : null
+}
+
+const categoryGroups = (raw) => Object.entries(raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {})
+  .map(([label, value]) => ({ label, count: metricNumber(value), percent: null }))
+  .filter((group) => group.count !== null)
+
+const dashboardValue = (metric, metrics) => {
+  const raw = valueAt(metrics, metric.numerator)
+  if (metric.format === 'map') return categoryGroups(raw).reduce((sum, group) => sum + group.count, 0)
+  const numerator = metricNumber(raw) ?? 0
+  if (!metric.denominator) return numerator
+  const denominator = metricNumber(valueAt(metrics, metric.denominator))
+  if (denominator === null || denominator <= 0) return null
+  const ratio = numerator / denominator
+  if (metric.format === 'averageGrams') return Math.round(ratio)
+  return Number((metric.format === 'percent' ? ratio * 100 : ratio).toFixed(1))
+}
+
+const dashboardUnit = (format) => {
+  if (format === 'percent') return '%'
+  if (format === 'average') return 'visits per client'
+  if (format === 'averageGrams') return 'g'
+  if (format === 'map') return 'category entries'
+  return ''
+}
+
 async function queryDashboard (args, { user, runDashboardQuery }) {
-  const metric = metricByKey[text(args.metricKey)]
+  const key = text(args.metricKey)
+  const split = key === 'registration_split'
+  const metric = split ? metricByKey.total_clients : Object.hasOwn(metricByKey, key) && metricByKey[key]
   if (!metric) throw new ToolError('invalid-argument', 'Unknown dashboard metric.')
   const dimension = text(args.dimension || 'month')
   if (!CHART_DIMENSIONS.includes(dimension)) {
     throw new ToolError('invalid-argument', 'Chart dimension must be month, facility, township, or region.')
   }
-  const chartType = chartFor(args.chart, dimension === 'month' ? 'trend' : 'bar')
+  const byCategory = metric.format === 'map' && !text(args.dimension)
+  const defaultChart = byCategory ? metric.chart : dimension === 'month' ? 'trend' : 'bar'
+  const requestedChart = chartFor(args.chart, defaultChart)
+  const chartType = (metric.denominator && requestedChart === 'donut') || (byCategory && requestedChart === 'trend')
+    ? defaultChart
+    : requestedChart
   const filters = normalizeArgs(args)
   if (!text(filters.startDate) || !text(filters.endDate)) {
     throw new ToolError('invalid-argument', 'Dashboard questions need a start date and an end date.')
@@ -346,25 +384,48 @@ async function queryDashboard (args, { user, runDashboardQuery }) {
     department: text(args.department),
     facilityTypes: Array.isArray(args.facilityTypes) ? args.facilityTypes : []
   })
-  const value = valueAt(result.metrics, metric.numerator)
-  const series = ((result.seriesByDimension && result.seriesByDimension[dimension]) || [])
-    .map((item) => ({
-      label: item.label,
-      count: valueAt(item.metrics, metric.numerator) || 0,
-      percent: null
-    }))
+  const value = dashboardValue(metric, result.metrics)
+  const series = byCategory
+    ? categoryGroups(valueAt(result.metrics, metric.numerator))
+    : (result.seriesByDimension?.[dimension] || []).map((item) => ({
+        label: item.label, count: dashboardValue(metric, item.metrics), percent: null
+      }))
+  // The chart renderer coerces null to zero; only send measurable points.
+  const groups = series.filter((point) => point.count !== null)
+  const missing = series.length - groups.length
+  const unit = dashboardUnit(metric.format)
+  const display = value === null
+    ? 'unavailable (no positive denominator)'
+    : `${value}${unit && unit !== '%' ? ' ' : ''}${unit}`
+  const scope = filters.facilityCode
+    ? facilityName(filters.facilityCode) || filters.facilityCode
+    : text(filters.township) || text(filters.region) || 'all regions'
+  const period = text(args.periodMode) === 'all_time' ? 'all time' : `from ${filters.startDate} to ${filters.endDate}`
+  if (split) {
+    const [motherPath, babyPath] = metric.detailPaths
+    const mothers = metricNumber(valueAt(result.metrics, motherPath)) ?? 0
+    const babies = metricNumber(valueAt(result.metrics, babyPath)) ?? 0
+    return {
+      tool: 'query_dashboard', metricKey: key, partial: false, value: null,
+      groups: [{ label: 'Mothers', count: mothers }, { label: 'Babies', count: babies }],
+      chart: { type: 'donut', title: 'Mothers and babies', dimension: 'category' },
+      summary: `Registration figures for ${scope}, ${period}: ${mothers} mothers and ${babies} babies.`,
+      scope, period
+    }
+  }
   return {
     tool: 'query_dashboard',
     metricKey: metric.key,
-    value: typeof value === 'number' ? value : value || 0,
-    groups: series,
-    chart: { type: chartType, title: metric.label, dimension },
+    value,
+    groups,
+    chart: groups.length ? {
+      type: chartType,
+      title: unit ? `${metric.label} (${unit})` : metric.label,
+      dimension: byCategory ? 'category' : dimension
+    } : null,
     partial: false,
-    summary: `${metric.label} for ${
-      filters.facilityCode
-        ? facilityName(filters.facilityCode) || filters.facilityCode
-        : text(filters.region) || 'Nay Pyi Taw'
-    }, ${text(args.periodMode) === 'all_time' ? 'all time' : `from ${filters.startDate} to ${filters.endDate}`}: ${typeof value === 'number' ? value : value || 0}.`
+    summary: `${metric.label} for ${scope}, ${period}: ${display}.` +
+      (missing ? ` Unavailable groups omitted: ${missing} (no positive denominator).` : '')
   }
 }
 

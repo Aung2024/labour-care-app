@@ -18,7 +18,6 @@ const {
 } = require('./plan')
 
 const REGION = 'us-central1'
-const MAX_ROUNDS = 4
 const AUDIT_COLLECTION = 'assistant_audit'
 const AUDIT_ARG_KEYS = [
   'collection',
@@ -207,7 +206,7 @@ const present = (answer, last) => {
     chart: result.chart || null,
     partial: !!result.partial,
     notice: result.partial
-      ? 'This is not the full Nay Pyi Taw total. The read reached its limit before every record was included.'
+      ? 'Partial result: not every matching record is included. Do not use this as a total.'
       : '',
     rows: result.rows || []
   }
@@ -243,40 +242,17 @@ const answerQuestion = async ({
     role: 'user',
     parts: [{ text: userTurn(asked, safeContext) }]
   }]
-  let last = null
-  for (let round = 0; round < MAX_ROUNDS; round += 1) {
-    const body = {
-      systemInstruction: { parts: [{ text: systemInstruction() }] },
-      tools: [{ functionDeclarations: FUNCTION_DECLARATIONS }],
-      contents
-    }
-    const payload = await generate(body)
-    const parts = payload && payload.candidates && payload.candidates[0] &&
-      payload.candidates[0].content && payload.candidates[0].content.parts || []
-    const calls = parts.filter((part) => part.functionCall)
-    const modelText = parts
-      .filter((part) => part.text)
-      .map((part) => part.text)
-      .join('\n')
-      .trim()
-    if (!calls.length) return present(modelText, last)
-    for (const part of calls) {
-      const call = part.functionCall || {}
-      const args = fillToolArgs(call.name, call.args || {}, safeContext, asked)
-      const result = await executeTool(call.name, args, { store, user, runDashboardQuery })
-      last = { name: call.name, result }
-      if (audit) {
-        await audit({
-          question: asked,
-          tool: call.name,
-          args,
-          patientId: result.openedPatientId || ''
-        })
-      }
-    }
-    return present(answerText(asked, last.result), last)
+  const payload = await generate({
+    systemInstruction: { parts: [{ text: systemInstruction() }] },
+    tools: [{ functionDeclarations: FUNCTION_DECLARATIONS }],
+    contents
+  })
+  const calls = (payload?.candidates?.[0]?.content?.parts || []).filter((part) => part.functionCall)
+  if (calls.length !== 1) {
+    return present('I could not verify a single figure for that question. Try one indicator, such as ANC clients or ANC visits, and an optional period.')
   }
-  return present('I need a narrower question to finish this safely.', last)
+  const call = calls[0].functionCall
+  return finish(call.name, fillToolArgs(call.name, call.args || {}, safeContext, asked))
 }
 
 const loadAssistantUser = async (request, database) => {
