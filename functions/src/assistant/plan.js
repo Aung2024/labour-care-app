@@ -13,10 +13,23 @@ const todayInYangon = (now = new Date()) => new Intl.DateTimeFormat('en-CA', {
 
 const thisYearRange = (now = new Date()) => {
   const today = todayInYangon(now)
-  return { startDate: `${today.slice(0, 4)}-01-01`, endDate: today }
+  return { startDate: `${today.slice(0, 4)}-01-01`, endDate: today, periodMode: 'months' }
 }
 
+const allTimeRange = (now = new Date()) => ({
+  startDate: ALL_TIME_START,
+  endDate: todayInYangon(now),
+  periodMode: 'all_time'
+})
+
+const DEFAULT_REGION = 'Nay Pyi Taw'
+const ALL_TIME_START = '2000-01-01'
+
 const mentionsThisYear = (question) => /this year|ယခုနှစ်|ဒီနှစ်/i.test(question)
+
+const asksForThisFacility = (question) => /this facility|this hospital|ဒီဆေးရုံ|ဒီဌာန/i.test(question)
+
+const asksForThisPeriod = (question) => /this period|this range|ဒီကာလ/i.test(question)
 
 const facilityMentioned = (question) => {
   const asked = normalize(question)
@@ -29,21 +42,21 @@ const facilityMentioned = (question) => {
 }
 
 const placeArgs = (question, context) => {
-  const args = {}
-  if (context.facilityCode) args.facilityCode = context.facilityCode
-  else if (context.facilityName) args.facilityName = context.facilityName
-  else {
-    const name = facilityMentioned(question)
-    if (name) args.facilityName = name
+  const named = facilityMentioned(question)
+  if (named) return { facilityName: named }
+  if (asksForThisFacility(question)) {
+    if (context.facilityCode) return { facilityCode: context.facilityCode }
+    if (context.facilityName) return { facilityName: context.facilityName }
   }
-  if (context.township) args.township = context.township
-  if (context.region) args.region = context.region
-  return args
+  if (context.township && /this township|ဒီမြို့နယ်/i.test(question)) {
+    return { township: context.township }
+  }
+  return { region: DEFAULT_REGION }
 }
 
 const dateArgs = (question, context, now) => {
-  if (context.startDate && context.endDate) {
-    return { startDate: context.startDate, endDate: context.endDate }
+  if (asksForThisPeriod(question) && context.startDate && context.endDate) {
+    return { startDate: context.startDate, endDate: context.endDate, periodMode: 'months' }
   }
   if (mentionsThisYear(question)) return thisYearRange(now)
   return {}
@@ -55,20 +68,34 @@ const planQuestion = (question, context = {}, now = new Date()) => {
   const dates = dateArgs(asked, context, now)
 
   if (/goiter|လည်ပင်း|ဂွိုက်တာ|ဂွိုင်တာ/i.test(asked)) {
-    const args = {
-      collection: 'antenatal_visits',
-      field: 'goiterStatus',
-      chart: 'donut',
-      ...place
+    return {
+      name: 'group_field',
+      args: {
+        collection: 'antenatal_visits',
+        field: 'goiterStatus',
+        chart: 'donut',
+        ...place,
+        ...dates
+      }
     }
-    if (!args.facilityCode && !args.facilityName && !args.township && !args.region) {
-      Object.assign(args, dates.startDate ? dates : thisYearRange(now))
-    }
-    return { name: 'group_field', args }
   }
 
   if (/waiting for approval|midwives are waiting|approval စောင့်/i.test(asked)) {
     return { name: 'find_users', args: { role: 'Midwife', approved: 'false', ...place } }
+  }
+
+  if (/\banc\b|antenatal|ကိုယ်ဝန်ဆောင်|ကိုယ်ဝန်/i.test(asked)) {
+    return {
+      name: 'query_dashboard',
+      args: {
+        metricKey: 'anc_clients',
+        dimension: 'month',
+        chart: 'trend',
+        periodMode: 'months',
+        ...place,
+        ...(dates.startDate ? dates : allTimeRange(now))
+      }
+    }
   }
 
   if (/how many clients this year|clients this year|ယခုနှစ်.*လူနာ|ဒီနှစ်.*လူနာ/i.test(asked)) {
@@ -78,9 +105,8 @@ const planQuestion = (question, context = {}, now = new Date()) => {
         metricKey: 'total_clients',
         dimension: 'month',
         chart: 'trend',
-        periodMode: 'months',
         ...place,
-        ...(dates.startDate ? dates : thisYearRange(now))
+        ...(dates.startDate ? dates : allTimeRange(now))
       }
     }
   }
@@ -97,19 +123,20 @@ const planQuestion = (question, context = {}, now = new Date()) => {
 
 const fillToolArgs = (name, args, context = {}, question = '', now = new Date()) => {
   const next = { ...(args || {}) }
-  const place = placeArgs(question, context)
   if (!next.facilityCode && !next.facilityName && !next.township && !next.region) {
-    if (place.facilityCode) next.facilityCode = place.facilityCode
-    if (place.facilityName) next.facilityName = place.facilityName
-    if (place.township) next.township = place.township
-    if (place.region) next.region = place.region
+    Object.assign(next, placeArgs(question, context))
   }
-  const needsDates = name === 'query_dashboard' || mentionsThisYear(question)
-  if (needsDates && (!next.startDate || !next.endDate)) {
+  if (name === 'query_dashboard' && (!next.startDate || !next.endDate)) {
+    const period = mentionsThisYear(question) || asksForThisPeriod(question)
+      ? (dateArgs(question, context, now).startDate ? dateArgs(question, context, now) : thisYearRange(now))
+      : allTimeRange(now)
+    next.startDate = next.startDate || period.startDate
+    next.endDate = next.endDate || period.endDate
+    next.periodMode = next.periodMode || period.periodMode
+  }
+  if (name !== 'query_dashboard' && (mentionsThisYear(question) || asksForThisPeriod(question))) {
     const dates = dateArgs(question, context, now)
-    const range = dates.startDate ? dates : thisYearRange(now)
-    next.startDate = next.startDate || range.startDate
-    next.endDate = next.endDate || range.endDate
+    if (!next.startDate || !next.endDate) Object.assign(next, dates.startDate ? dates : thisYearRange(now))
   }
   return next
 }
@@ -137,12 +164,17 @@ const describeModelError = (error) => {
   if (/currently full/i.test(message)) {
     return 'The free assistant is busy right now. Wait about 30 seconds and ask again.'
   }
+  if (/took too long/i.test(message)) {
+    return 'The assistant model took too long. Ask for a count, ANC, Goiter, or midwives waiting for approval.'
+  }
   return ''
 }
 
 module.exports = {
+  DEFAULT_REGION,
   todayInYangon,
   thisYearRange,
+  allTimeRange,
   facilityMentioned,
   planQuestion,
   fillToolArgs,

@@ -10,7 +10,7 @@ const { executeTool, publicCopy, ToolError } = require('../src/assistant/tools')
 const { FACILITIES } = require('../src/assistant/facilities')
 const { isDeniedField } = require('../src/assistant/schema-catalog')
 const { FUNCTION_DECLARATIONS, answerQuestion, loadAssistantUser, modelPayload } = require('../src/assistant/ask')
-const { describeModelError, thisYearRange } = require('../src/assistant/plan')
+const { allTimeRange, describeModelError, thisYearRange } = require('../src/assistant/plan')
 const { fromCompletion, openAiTools, toMessages } = require('../src/assistant/bazaarlink')
 const { runDashboardV4Query } = require('../src/analytics/v4-functions')
 
@@ -277,7 +277,7 @@ test('common questions answer from the records without the model', async () => {
   })
   assert.equal(dashboardInput.startDate, year.startDate)
   assert.equal(dashboardInput.endDate, year.endDate)
-  assert.match(clients.answer, /Total Clients from/)
+  assert.match(clients.answer, /Total Clients for Nay Pyi Taw, from/)
   assert.equal(clients.value, 40)
 
   const patients = await answerQuestion({
@@ -285,7 +285,11 @@ test('common questions answer from the records without the model', async () => {
     question: 'လူနာဘယ်နှစ်ယောက်ရှိသလဲ',
     context: {},
     store: createMemoryStore({
-      patients: [{ id: 'p1', facility_code: '007' }, { id: 'p2', facility_code: '008' }]
+      patients: [
+        { id: 'p1', facility_code: '007', region: 'Nay Pyi Taw' },
+        { id: 'p2', facility_code: '008', region: 'Nay Pyi Taw' },
+        { id: 'p3', facility_code: '099', region: 'Yangon' }
+      ]
     }),
     runDashboardQuery: async () => {
       throw new Error('The dashboard query should not run.')
@@ -329,8 +333,8 @@ test('common questions answer from the records without the model', async () => {
     context: {},
     store: createMemoryStore({
       users: [
-        { id: 'm1', role: 'Midwife', approved: false, name: 'Daw Hla', password: 'secret' },
-        { id: 'm2', role: 'Midwife', approved: true, name: 'Daw Myint' }
+        { id: 'm1', role: 'Midwife', approved: false, name: 'Daw Hla', password: 'secret', region: 'Nay Pyi Taw' },
+        { id: 'm2', role: 'Midwife', approved: true, name: 'Daw Myint', region: 'Nay Pyi Taw' }
       ]
     }),
     runDashboardQuery: async () => {
@@ -345,17 +349,42 @@ test('common questions answer from the records without the model', async () => {
   assert.equal(midwives.rows[0].password, undefined)
 })
 
-test('a missing dashboard date uses this year before the model is asked again', async () => {
-  const year = thisYearRange()
+test('an ANC question uses all of Nay Pyi Taw and does not call the model', async () => {
+  const allTime = allTimeRange()
   const result = await answerQuestion({
     user: { uid: 'admin-1', role: 'super admin' },
-    question: 'Show ANC clients',
-    context: {},
+    question: 'ANC ဘယ်လိုရှိသလဲ',
+    context: { facilityCode: '007', startDate: '2026-01-01', endDate: '2026-01-31' },
     store: createMemoryStore({}),
     runDashboardQuery: async (user, input) => {
-      assert.equal(input.startDate, year.startDate)
-      assert.equal(input.endDate, year.endDate)
-      return { metrics: { anc: { clients: 7 } }, seriesByDimension: { month: [] } }
+      assert.equal(input.region, 'Nay Pyi Taw')
+      assert.equal(input.facilityCode, '')
+      assert.equal(input.periodMode, 'all_time')
+      assert.equal(input.startDate, allTime.startDate)
+      assert.equal(input.endDate, allTime.endDate)
+      return { metrics: { anc: { clients: 15 } }, seriesByDimension: { month: [] } }
+    },
+    generate: async () => {
+      throw new Error('The model should not be called.')
+    }
+  })
+  assert.match(result.answer, /ANC Clients for Nay Pyi Taw, all time/)
+  assert.equal(result.value, 15)
+})
+
+test('a dashboard question with no period uses all of Nay Pyi Taw', async () => {
+  const allTime = allTimeRange()
+  const result = await answerQuestion({
+    user: { uid: 'admin-1', role: 'super admin' },
+    question: 'Show the registered client total',
+    context: { facilityCode: '007', startDate: '2026-01-01', endDate: '2026-01-31' },
+    store: createMemoryStore({}),
+    runDashboardQuery: async (user, input) => {
+      assert.equal(input.region, 'Nay Pyi Taw')
+      assert.equal(input.facilityCode, '')
+      assert.equal(input.periodMode, 'all_time')
+      assert.equal(input.startDate, allTime.startDate)
+      return { metrics: { registration: { total: 7 } }, seriesByDimension: { month: [] } }
     },
     generate: async () => ({
       candidates: [{
@@ -363,14 +392,14 @@ test('a missing dashboard date uses this year before the model is asked again', 
           parts: [{
             functionCall: {
               name: 'query_dashboard',
-              args: { metricKey: 'anc_clients', dimension: 'month', chart: 'trend' }
+              args: { metricKey: 'total_clients', dimension: 'month', chart: 'trend' }
             }
           }]
         }
       }]
     })
   })
-  assert.match(result.answer, /ANC Clients from/)
+  assert.match(result.answer, /Total Clients for Nay Pyi Taw, all time/)
   assert.equal(result.value, 7)
 })
 

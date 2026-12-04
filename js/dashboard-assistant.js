@@ -150,6 +150,7 @@
     }
     log.appendChild(article)
     log.scrollTop = log.scrollHeight
+    return article
   }
 
   var callAssistant = async function (question) {
@@ -243,12 +244,22 @@
 
     var ask = async function (question) {
       appendMessage(log, { question: question }, 'user')
+      var pending = appendMessage(log, {
+        answer: 'Calculating this from the live records. Please wait.'
+      }, 'assistant')
+      pending.classList.add('assistant-message--pending')
       send.disabled = true
       try {
         var result = await callAssistant(question)
+        pending.remove()
         appendMessage(log, result, 'assistant')
       } catch (error) {
-        appendMessage(log, { answer: error.message || 'The assistant could not answer that question.' }, 'assistant')
+        pending.remove()
+        var message = error && error.message
+        if (!message || message === 'Failed to fetch' || /ERR_CONNECTION|network/i.test(message)) {
+          message = 'The assistant did not finish in time. Please ask again.'
+        }
+        appendMessage(log, { answer: message }, 'assistant')
       } finally {
         send.disabled = false
         input.focus()

@@ -146,6 +146,12 @@ async function countRecords (args, store) {
   const value = collection === 'patients'
     ? await store.countPatients(filters)
     : await store.countUsers(filters)
+  const place = filters.facilityCode
+    ? facilityName(filters.facilityCode) || filters.facilityCode
+    : text(filters.region) || 'Nay Pyi Taw'
+  const period = text(filters.startDate) && text(filters.endDate)
+    ? `from ${filters.startDate} to ${filters.endDate}`
+    : 'all time'
   return {
     tool: 'count_records',
     collection,
@@ -153,11 +159,15 @@ async function countRecords (args, store) {
     groups: [{ label: collection, count: value, percent: null }],
     chart: null,
     partial: false,
-    summary: `${value} ${collection} match the filters.`
+    summary: `${value} ${collection} in ${place}, ${period}.`
   }
 }
 
+const VISIT_READ_BATCH = 25
+const SCAN_BUDGET_MS = 12000
+
 async function groupedVisitRows (args, store, spec) {
+  const started = Date.now()
   const filters = normalizeArgs(args)
   const hasGeo = !!(filters.facilityCode || text(filters.township) || text(filters.region))
   if (!hasGeo && text(filters.startDate) && text(filters.endDate)) {
@@ -173,20 +183,25 @@ async function groupedVisitRows (args, store, spec) {
   const rows = []
   let partial = patients.partial
   let seen = 0
-  for (const patient of patients.rows) {
-    if (seen >= VISIT_SCAN_CAP) {
+  for (let index = 0; index < patients.rows.length; index += VISIT_READ_BATCH) {
+    if (seen >= VISIT_SCAN_CAP || Date.now() - started >= SCAN_BUDGET_MS) {
       partial = true
       break
     }
-    const visits = await store.listVisits(patient.id, args.collection, VISITS_PER_PATIENT)
-    visits.forEach((visit) => {
-      if (seen >= VISIT_SCAN_CAP) {
-        partial = true
-        return
-      }
-      if (!inDateRange(visit[spec.dateField], text(filters.startDate), text(filters.endDate))) return
-      rows.push(visit)
-      seen += 1
+    const batch = patients.rows.slice(index, index + VISIT_READ_BATCH)
+    const pages = await Promise.all(batch.map((patient) => (
+      store.listVisits(patient.id, args.collection, VISITS_PER_PATIENT)
+    )))
+    pages.forEach((visits) => {
+      visits.forEach((visit) => {
+        if (seen >= VISIT_SCAN_CAP) {
+          partial = true
+          return
+        }
+        if (!inDateRange(visit[spec.dateField], text(filters.startDate), text(filters.endDate))) return
+        rows.push(visit)
+        seen += 1
+      })
     })
   }
   return { rows, partial }
@@ -227,7 +242,11 @@ async function groupField (args, store) {
     value: groups.find((group) => group.label === 'Yes')?.count ?? null,
     chart: { type: chartType, title: spec.label },
     partial,
-    summary: summaryFromGroups(spec.label, groups, partial),
+    summary: `${summaryFromGroups(spec.label, groups, partial)} Scope: ${
+      filters.facilityCode
+        ? facilityName(filters.facilityCode) || filters.facilityCode
+        : text(filters.region) || 'Nay Pyi Taw'
+    }, ${text(filters.startDate) && text(filters.endDate) ? `${filters.startDate} to ${filters.endDate}` : 'all time'}.`,
     facilityName: facilityName(filters.facilityCode)
   }
 }
@@ -341,7 +360,11 @@ async function queryDashboard (args, { user, runDashboardQuery }) {
     groups: series,
     chart: { type: chartType, title: metric.label, dimension },
     partial: false,
-    summary: `${metric.label} from ${filters.startDate} to ${filters.endDate}: ${typeof value === 'number' ? value : value || 0}.`
+    summary: `${metric.label} for ${
+      filters.facilityCode
+        ? facilityName(filters.facilityCode) || filters.facilityCode
+        : text(filters.region) || 'Nay Pyi Taw'
+    }, ${text(args.periodMode) === 'all_time' ? 'all time' : `from ${filters.startDate} to ${filters.endDate}`}: ${typeof value === 'number' ? value : value || 0}.`
   }
 }
 

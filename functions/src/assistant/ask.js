@@ -148,7 +148,9 @@ const systemInstruction = () => {
     'You are the MNCH data assistant for a Super Admin.',
     'Choose one read-only tool. Never invent a count, percentage, name, or chart value.',
     'Use query_dashboard for dashboardMetrics. Always include startDate and endDate.',
-    `Today is ${today}. If the question says this year, or no date is available, use ${today.slice(0, 4)}-01-01 through ${today}.`,
+    `Today is ${today}. The default scope is every facility in Nay Pyi Taw, all time.`,
+    'Add a facility only when the question names one. Add dates only when the question names a period.',
+    'For a dashboard question with no period, use periodMode all_time, startDate 2000-01-01, and endDate today, with region Nay Pyi Taw.',
     'Use group_field for form fields. Goiter is antenatal_visits.goiterStatus.',
     'A Goiter percentage is Yes divided by Yes + No + Unknown.',
     'Use count_records for how many patients or users exist.',
@@ -205,7 +207,7 @@ const present = (answer, last) => {
     chart: result.chart || null,
     partial: !!result.partial,
     notice: result.partial
-      ? 'The result reached the read limit. Narrow the facility or date range for a complete figure.'
+      ? 'This is not the full Nay Pyi Taw total. The read reached its limit before every record was included.'
       : '',
     rows: result.rows || []
   }

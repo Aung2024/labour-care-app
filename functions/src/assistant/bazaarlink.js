@@ -105,19 +105,32 @@ const generateBazaarlink = async ({ apiKey, body, model, fetchImpl }) => {
   if (!apiKey) throw new Error('Bazaarlink API key is not configured.')
   const declarations = body.tools && body.tools[0] && body.tools[0].functionDeclarations
   const fetchFn = fetchImpl || fetch
-  const response = await fetchFn(ENDPOINT, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`
-    },
-    body: JSON.stringify({
-      model: model || DEFAULT_MODEL,
-      messages: toMessages(body),
-      tools: openAiTools(declarations),
-      max_tokens: 800
+  const controller = typeof AbortController === 'function' ? new AbortController() : null
+  const timer = controller ? setTimeout(() => controller.abort(), 12000) : null
+  let response
+  try {
+    response = await fetchFn(ENDPOINT, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`
+      },
+      body: JSON.stringify({
+        model: model || DEFAULT_MODEL,
+        messages: toMessages(body),
+        tools: openAiTools(declarations),
+        max_tokens: 800
+      }),
+      signal: controller ? controller.signal : undefined
     })
-  })
+  } catch (error) {
+    if (error && (error.name === 'AbortError' || /aborted/i.test(error.message || ''))) {
+      throw new Error('The assistant model took too long.')
+    }
+    throw error
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
   const payload = await response.json().catch(() => ({}))
   if (!response.ok) {
     const message = payload.error && payload.error.message
