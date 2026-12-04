@@ -8,7 +8,7 @@ const { runDashboardV4Query } = require('../analytics/v4-functions')
 const { catalogForPrompt } = require('./schema-catalog')
 const { executeTool, ToolError } = require('./tools')
 const { createFirestoreStore } = require('./firestore-store')
-const { candidateParts, generateGemini } = require('./gemini')
+const { generateBazaarlink } = require('./bazaarlink')
 
 const REGION = 'us-central1'
 const MAX_ROUNDS = 4
@@ -28,7 +28,7 @@ const AUDIT_ARG_KEYS = [
   'chart',
   'dimension'
 ]
-const geminiApiKey = defineSecret('GEMINI_API_KEY')
+const bazaarlinkApiKey = defineSecret('BAZAARLINK_API_KEY')
 
 const FUNCTION_DECLARATIONS = [
   {
@@ -218,7 +218,8 @@ const answerQuestion = async ({
       contents
     }
     const payload = await generate(body)
-    const parts = candidateParts(payload)
+    const parts = payload && payload.candidates && payload.candidates[0] &&
+      payload.candidates[0].content && payload.candidates[0].content.parts || []
     const calls = parts.filter((part) => part.functionCall)
     const modelText = parts
       .filter((part) => part.text)
@@ -243,6 +244,7 @@ const answerQuestion = async ({
       }
       responses.push({
         functionResponse: {
+          id: call.id,
           name: call.name,
           response: modelPayload(result)
         }
@@ -305,10 +307,10 @@ const askDashboardAssistant = onCall({
   region: REGION,
   timeoutSeconds: 120,
   memory: '512MiB',
-  secrets: [geminiApiKey]
+  secrets: [bazaarlinkApiKey]
 }, async (request) => askWithDatabase(request, {
   database: admin.firestore(),
-  generate: (body) => generateGemini({ apiKey: geminiApiKey.value(), body })
+  generate: (body) => generateBazaarlink({ apiKey: bazaarlinkApiKey.value(), body })
 }))
 
 module.exports = {

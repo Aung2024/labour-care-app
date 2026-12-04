@@ -9,7 +9,8 @@ const { HttpsError } = require('firebase-functions/v2/https')
 const { executeTool, publicCopy, ToolError } = require('../src/assistant/tools')
 const { FACILITIES } = require('../src/assistant/facilities')
 const { isDeniedField } = require('../src/assistant/schema-catalog')
-const { answerQuestion, loadAssistantUser, modelPayload } = require('../src/assistant/ask')
+const { FUNCTION_DECLARATIONS, answerQuestion, loadAssistantUser, modelPayload } = require('../src/assistant/ask')
+const { fromCompletion, openAiTools, toMessages } = require('../src/assistant/bazaarlink')
 const { runDashboardV4Query } = require('../src/analytics/v4-functions')
 
 const createMemoryStore = (data) => {
@@ -227,7 +228,34 @@ test('unknown chart dimensions are rejected', async () => {
   assert.equal(typeof runDashboardV4Query, 'function')
 })
 
-test('Gemini receives the Goiter tool result and not a patient export', async () => {
+test('Bazaarlink keeps the tool call id and the tool result together', () => {
+  const tools = openAiTools(FUNCTION_DECLARATIONS)
+  assert.equal(tools[0].function.parameters.type, 'object')
+  const messages = toMessages({
+    systemInstruction: { parts: [{ text: 'Use tools.' }] },
+    contents: [
+      { role: 'user', parts: [{ text: 'How many patients?' }] },
+      { role: 'model', parts: [{ functionCall: { name: 'count_records', args: { collection: 'patients' } } }] },
+      { role: 'user', parts: [{ functionResponse: { name: 'count_records', response: { value: 12 } } }] }
+    ]
+  })
+  assert.equal(messages[2].tool_calls[0].id, messages[3].tool_call_id)
+  assert.match(messages[3].content, /"value":12/)
+  const parsed = fromCompletion({
+    choices: [{
+      message: {
+        content: '',
+        tool_calls: [{
+          id: 'call_abc',
+          function: { name: 'count_records', arguments: '{"collection":"patients"}' }
+        }]
+      }
+    }]
+  })
+  assert.equal(parsed.candidates[0].content.parts[0].functionCall.args.collection, 'patients')
+})
+
+test('the model receives the Goiter tool result and not a patient export', async () => {
   const bodies = []
   const result = await answerQuestion({
     user: { uid: 'admin-1', role: 'super admin' },
