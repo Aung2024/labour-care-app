@@ -10,6 +10,7 @@ const { executeTool, publicCopy, ToolError } = require('../src/assistant/tools')
 const { FACILITIES } = require('../src/assistant/facilities')
 const { isDeniedField } = require('../src/assistant/schema-catalog')
 const { FUNCTION_DECLARATIONS, answerQuestion, loadAssistantUser, modelPayload } = require('../src/assistant/ask')
+const { describeModelError, thisYearRange } = require('../src/assistant/plan')
 const { fromCompletion, openAiTools, toMessages } = require('../src/assistant/bazaarlink')
 const { runDashboardV4Query } = require('../src/analytics/v4-functions')
 
@@ -255,11 +256,136 @@ test('Bazaarlink keeps the tool call id and the tool result together', () => {
   assert.equal(parsed.candidates[0].content.parts[0].functionCall.args.collection, 'patients')
 })
 
-test('the model receives the Goiter tool result and not a patient export', async () => {
+test('common questions answer from the records without the model', async () => {
+  const year = thisYearRange()
+  let dashboardInput = null
+  const clients = await answerQuestion({
+    user: { uid: 'admin-1', role: 'super admin' },
+    question: 'How many clients this year?',
+    context: {},
+    store: createMemoryStore({ patients: [] }),
+    runDashboardQuery: async (user, input) => {
+      dashboardInput = input
+      return {
+        metrics: { registration: { total: 40 } },
+        seriesByDimension: { month: [{ label: '2026-01', metrics: { registration: { total: 40 } } }] }
+      }
+    },
+    generate: async () => {
+      throw new Error('The model should not be called.')
+    }
+  })
+  assert.equal(dashboardInput.startDate, year.startDate)
+  assert.equal(dashboardInput.endDate, year.endDate)
+  assert.match(clients.answer, /Total Clients from/)
+  assert.equal(clients.value, 40)
+
+  const patients = await answerQuestion({
+    user: { uid: 'admin-1', role: 'super admin' },
+    question: 'လူနာဘယ်နှစ်ယောက်ရှိသလဲ',
+    context: {},
+    store: createMemoryStore({
+      patients: [{ id: 'p1', facility_code: '007' }, { id: 'p2', facility_code: '008' }]
+    }),
+    runDashboardQuery: async () => {
+      throw new Error('The dashboard query should not run.')
+    },
+    generate: async () => {
+      throw new Error('The model should not be called.')
+    }
+  })
+  assert.equal(patients.answer, 'လူနာ 2 ယောက် ရှိသည်။')
+  assert.equal(patients.value, 2)
+
+  const goiter = await answerQuestion({
+    user: { uid: 'admin-1', role: 'super admin' },
+    question: 'Goiter yes and no percentages for Pyinmana General Hospital',
+    context: {},
+    store: createMemoryStore({
+      patients: [{ id: 'p1', name: 'Daw Aye', facility_code: '007' }],
+      visits: {
+        p1: {
+          antenatal_visits: [
+            { id: 'v1', goiterStatus: 'Yes' },
+            { id: 'v2', goiterStatus: 'No' }
+          ]
+        }
+      }
+    }),
+    runDashboardQuery: async () => {
+      throw new Error('The dashboard query should not run.')
+    },
+    generate: async () => {
+      throw new Error('The model should not be called.')
+    }
+  })
+  assert.equal(goiter.chart.type, 'donut')
+  assert.match(goiter.answer, /Yes: 1/)
+  assert.equal(goiter.answer.includes('Daw Aye'), false)
+
+  const midwives = await answerQuestion({
+    user: { uid: 'admin-1', role: 'super admin' },
+    question: 'Which midwives are waiting for approval?',
+    context: {},
+    store: createMemoryStore({
+      users: [
+        { id: 'm1', role: 'Midwife', approved: false, name: 'Daw Hla', password: 'secret' },
+        { id: 'm2', role: 'Midwife', approved: true, name: 'Daw Myint' }
+      ]
+    }),
+    runDashboardQuery: async () => {
+      throw new Error('The dashboard query should not run.')
+    },
+    generate: async () => {
+      throw new Error('The model should not be called.')
+    }
+  })
+  assert.equal(midwives.value, 1)
+  assert.equal(midwives.rows[0].name, 'Daw Hla')
+  assert.equal(midwives.rows[0].password, undefined)
+})
+
+test('a missing dashboard date uses this year before the model is asked again', async () => {
+  const year = thisYearRange()
+  const result = await answerQuestion({
+    user: { uid: 'admin-1', role: 'super admin' },
+    question: 'Show ANC clients',
+    context: {},
+    store: createMemoryStore({}),
+    runDashboardQuery: async (user, input) => {
+      assert.equal(input.startDate, year.startDate)
+      assert.equal(input.endDate, year.endDate)
+      return { metrics: { anc: { clients: 7 } }, seriesByDimension: { month: [] } }
+    },
+    generate: async () => ({
+      candidates: [{
+        content: {
+          parts: [{
+            functionCall: {
+              name: 'query_dashboard',
+              args: { metricKey: 'anc_clients', dimension: 'month', chart: 'trend' }
+            }
+          }]
+        }
+      }]
+    })
+  })
+  assert.match(result.answer, /ANC Clients from/)
+  assert.equal(result.value, 7)
+})
+
+test('the free model limit is explained in plain language', () => {
+  const message = describeModelError(new Error(
+    'You have reached the daily limit of 60 free-model requests for your account'
+  ))
+  assert.match(message, /6:30 AM/)
+})
+
+test('a model tool call returns the verified summary and not a patient export', async () => {
   const bodies = []
   const result = await answerQuestion({
     user: { uid: 'admin-1', role: 'super admin' },
-    question: 'What are the Goiter yes and no percentages?',
+    question: 'Show the thyroid enlargement field for this facility',
     context: { facilityCode: '007', facilityName: 'Pyinmana General Hospital (200 Bedded)' },
     store: createMemoryStore({
       patients: [{ id: 'p1', name: 'Daw Aye', facility_code: '007' }],
@@ -305,10 +431,9 @@ test('the model receives the Goiter tool result and not a patient export', async
       }
     }
   })
-  const modelTurn = JSON.stringify(bodies[1])
-  assert.match(modelTurn, /"label":"Yes"/)
-  assert.equal(modelTurn.includes('Daw Aye'), false)
-  assert.equal(result.answer, 'Yes, No, and Unknown are each 33.3%.')
+  assert.equal(bodies.length, 1)
+  assert.match(result.answer, /Yes: 1 \(33\.3%\)/)
+  assert.equal(result.answer.includes('Daw Aye'), false)
   assert.equal(result.value, 1)
   assert.equal(result.chart.type, 'donut')
 })

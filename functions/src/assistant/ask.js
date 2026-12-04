@@ -9,6 +9,13 @@ const { catalogForPrompt } = require('./schema-catalog')
 const { executeTool, ToolError } = require('./tools')
 const { createFirestoreStore } = require('./firestore-store')
 const { generateBazaarlink } = require('./bazaarlink')
+const {
+  answerText,
+  describeModelError,
+  fillToolArgs,
+  planQuestion,
+  todayInYangon
+} = require('./plan')
 
 const REGION = 'us-central1'
 const MAX_ROUNDS = 4
@@ -134,19 +141,29 @@ const sanitizeContext = (context) => {
   }
 }
 
-const systemInstruction = () => [
-  'You are the MNCH data assistant for a Super Admin.',
-  'Answer from tool results only. Never invent a count, percentage, name, or chart value.',
-  'Use query_dashboard for metrics listed in dashboardMetrics.',
-  'Use group_field for form fields that are not dashboard metrics. Goiter is antenatal_visits.goiterStatus.',
-  'A Goiter percentage is Yes divided by Yes + No + Unknown. Also mention records with no answer.',
-  'Use count_records for how many patients or users exist.',
-  'Use find_patients or find_users for a short list. Do not ask for passwords, tokens, or credentials.',
-  'If the field is not in the catalog, say it is not available.',
-  'You cannot create, edit, or delete records.',
-  'When the question says this facility or this period, use the dashboard filters included with the question.',
-  `Catalog: ${JSON.stringify(catalogForPrompt())}`
-].join('\n')
+const systemInstruction = () => {
+  const catalog = catalogForPrompt()
+  const today = todayInYangon()
+  return [
+    'You are the MNCH data assistant for a Super Admin.',
+    'Choose one read-only tool. Never invent a count, percentage, name, or chart value.',
+    'Use query_dashboard for dashboardMetrics. Always include startDate and endDate.',
+    `Today is ${today}. If the question says this year, or no date is available, use ${today.slice(0, 4)}-01-01 through ${today}.`,
+    'Use group_field for form fields. Goiter is antenatal_visits.goiterStatus.',
+    'A Goiter percentage is Yes divided by Yes + No + Unknown.',
+    'Use count_records for how many patients or users exist.',
+    'Midwives waiting for approval are users with role Midwife and approved false.',
+    'Pass a facility name as written. The server resolves the code.',
+    'Use English tool and field names even when the question is Burmese.',
+    'If the field is not in the catalog, say it is not available.',
+    'You cannot create, edit, or delete records.',
+    `Catalog: ${JSON.stringify({
+      collections: catalog.collections,
+      dashboardMetrics: catalog.dashboardMetrics,
+      tools: catalog.tools
+    })}`
+  ].join('\n')
+}
 
 const userTurn = (question, context) => [
   question,
@@ -206,6 +223,20 @@ const answerQuestion = async ({
   const asked = clip(question, 2000)
   if (!asked) throw new ToolError('invalid-argument', 'Enter a question.')
   const safeContext = sanitizeContext(context)
+  const finish = async (name, args) => {
+    const result = await executeTool(name, args, { store, user, runDashboardQuery })
+    if (audit) {
+      await audit({
+        question: asked,
+        tool: name,
+        args,
+        patientId: result.openedPatientId || ''
+      })
+    }
+    return present(answerText(asked, result), { name, result })
+  }
+  const planned = planQuestion(asked, safeContext)
+  if (planned) return finish(planned.name, planned.args)
   const contents = [{
     role: 'user',
     parts: [{ text: userTurn(asked, safeContext) }]
@@ -227,11 +258,9 @@ const answerQuestion = async ({
       .join('\n')
       .trim()
     if (!calls.length) return present(modelText, last)
-    contents.push({ role: 'model', parts })
-    const responses = []
     for (const part of calls) {
       const call = part.functionCall || {}
-      const args = call.args || {}
+      const args = fillToolArgs(call.name, call.args || {}, safeContext, asked)
       const result = await executeTool(call.name, args, { store, user, runDashboardQuery })
       last = { name: call.name, result }
       if (audit) {
@@ -242,15 +271,8 @@ const answerQuestion = async ({
           patientId: result.openedPatientId || ''
         })
       }
-      responses.push({
-        functionResponse: {
-          id: call.id,
-          name: call.name,
-          response: modelPayload(result)
-        }
-      })
     }
-    contents.push({ role: 'user', parts: responses })
+    return present(answerText(asked, last.result), last)
   }
   return present('I need a narrower question to finish this safely.', last)
 }
@@ -298,6 +320,8 @@ const askWithDatabase = async (request, dependencies) => {
   } catch (error) {
     if (error instanceof HttpsError) throw error
     if (error instanceof ToolError) throw new HttpsError(error.code, error.message)
+    const explained = describeModelError(error)
+    if (explained) throw new HttpsError('unavailable', explained)
     console.error('askDashboardAssistant failed', error)
     throw new HttpsError('internal', 'The assistant could not answer that question.')
   }

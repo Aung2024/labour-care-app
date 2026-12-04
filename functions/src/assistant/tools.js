@@ -290,6 +290,8 @@ async function findUsers (args, store) {
   const page = await store.listUsers({ ...filters, limit: PATIENT_SCAN_CAP })
   const rows = page.rows.slice(0, FIND_LIMIT).map((row) => publicCopy({ ...row, id: row.id }, USER_PUBLIC_FIELDS))
   const partial = page.partial || page.rows.length > FIND_LIMIT
+  const waitingMidwives = filters.role === 'Midwife' && filters.approved === 'false'
+  const noun = waitingMidwives ? 'midwives waiting for approval' : 'accounts'
   return {
     tool: 'find_users',
     rows,
@@ -298,8 +300,8 @@ async function findUsers (args, store) {
     chart: null,
     partial,
     summary: partial
-      ? `Showing ${rows.length} accounts. Ask for a tighter filter to see more.`
-      : `Found ${rows.length} accounts.`
+      ? `Showing ${rows.length} ${noun}. Ask for a tighter filter to see more.`
+      : `Found ${rows.length} ${noun}.`
   }
 }
 
@@ -339,7 +341,7 @@ async function queryDashboard (args, { user, runDashboardQuery }) {
     groups: series,
     chart: { type: chartType, title: metric.label, dimension },
     partial: false,
-    summary: `${metric.label}: ${typeof value === 'number' ? value : value || 0}.`
+    summary: `${metric.label} from ${filters.startDate} to ${filters.endDate}: ${typeof value === 'number' ? value : value || 0}.`
   }
 }
 
